@@ -134,24 +134,42 @@ export async function playwrightStorage(action: string, key?: string, value?: st
 
 export async function playwrightCookieAccept(): Promise<string> {
   const page = await getActivePage();
-  const selectors = [
-    'button:has-text("Accept")', 'button:has-text("Accept All")',
-    'button:has-text("Accepter")', 'button:has-text("Tout accepter")',
-    'button:has-text("Agree")', 'button:has-text("OK")',
-    'button:has-text("Got it")', 'button:has-text("I agree")',
-    '[id*="cookie"] button', '[class*="cookie"] button',
-    '[id*="consent"] button', '[class*="consent"] button',
-  ];
-
-  for (const sel of selectors) {
-    try {
-      const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 1000 })) {
-        await btn.click({ timeout: 3000, noWaitAfter: true });
-        return `Cookie banner accepted via: ${sel}`;
+  const refusal = "(?!.*(?:sans accepter|without accept|refus|reject|d[ée]clin|deny|only|uniquement|seulement|necessary|n[ée]cessaires|essen[tc]i|param[èe]tr|pr[ée]f[ée]ren|settings|manage|g[ée]rer|personnalis|customi[sz]e))";
+  // Labels that can only be a consent banner, then any "accept / OK" button, but only inside a block about cookies or privacy
+  const explicit = new RegExp(`^${refusal}(?:tout accepter|accepter tout|(?:accept|allow) all|accept(?:er)?(?: all| tous)?(?: the| les)? cookies|accepter (?:et|&) (?:fermer|continuer)|autoriser tous les cookies)\\b`, "i");
+  const generic = new RegExp(`^${refusal}(?:accepter|j['’]accepte|(?:i )?accept|(?:i )?agree|allow|autoriser|tout autoriser|ok|got it|(?:j['’]ai )?compris|d['’]accord|(?:alle )?akzeptieren|aceptar|accetta|aceitar)(?![a-zà-ÿ0-9])`, "i"); // no "u" flag: Playwright cannot pass quotes in such a pattern
+  const aboutConsent = (el: Element): boolean => {
+    const words = /cookie|consent|gdpr|rgpd|privacy|vie priv[ée]e|confidentialit|traceur|donn[ée]es personnelles|personal data|datenschutz|privacidad/i;
+    let node: Element | null = el;
+    for (let i = 0; node && i < 8; i++) {
+      if (words.test(`${node.id} ${node.getAttribute("class") || ""} ${node.getAttribute("aria-label") || ""}`)) return true;
+      const text = (node as HTMLElement).innerText || "";
+      // On the page itself a footer link is enough to mention cookies: only a small block counts, never the whole body
+      if (text.length > (window.top === window ? 1500 : 5000) || (window.top === window && node === document.body)) return false;
+      if (words.test(text)) return true;
+      const root: Node = node.getRootNode();
+      node = node.parentElement || (root instanceof ShadowRoot ? root.host : null);
+    }
+    return false;
+  };
+  let failure = "";
+  for (const name of [explicit, generic]) {
+    for (const frame of page.frames()) {
+      const found = frame.getByRole("button", { name });
+      const count = Math.min(await withTimeout(found.count(), 1500, "cookie banner").catch(() => 0), 10);
+      for (let i = 0; i < count; i++) {
+        const btn = found.nth(i);
+        try {
+          if (!(await btn.isVisible())) continue;
+          if (name === generic && !(await btn.evaluate(aboutConsent, undefined, { timeout: 1500 }))) continue;
+          const label = ((await btn.innerText({ timeout: 1500 })) || (await btn.getAttribute("aria-label", { timeout: 1500 })) || "").trim();
+          await btn.click({ timeout: 3000, noWaitAfter: true });
+          return `Cookie banner accepted via: "${label}"`;
+        } catch (e) { failure = cleanError(e); }
       }
-    } catch {}
+    }
   }
+  if (failure) throw new Error(`Cookie banner found, but its button could not be clicked: ${failure}`);
   return "No cookie banner found";
 }
 

@@ -5,7 +5,7 @@ import { chromium, type Browser, type Page, type BrowserContext, type Download, 
 import { spawn } from "child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
-import { CDP_PORT, DEFAULT_CDP_PORT, PORT_FILE, ROVER_DIR, USER_DATA_DIR, cleanError, consoleBuffer, downloadBuffer, forgetPageRefs, listenedContexts, listenedPages, listenedSockets, net, networkBuffer, normalizeUrl, ownedPages, pendingDialogs, requestIds, shortUrl, sleep, withTimeout, wsBuffer } from "./state.js";
+import { CDP_PORT, CUSTOM_PROFILE, DEFAULT_CDP_PORT, type DownloadEntry, OWN_TAB, PORT_FILE, ROVER_DIR, USER_DATA_DIR, cleanError, consoleBuffer, downloadBuffer, forgetPageRefs, listenedContexts, listenedPages, listenedSockets, net, networkBuffer, normalizeUrl, ownedPages, pendingDialogs, requestIds, shortUrl, sleep, withTimeout, wsBuffer } from "./state.js";
 import { settleContent } from "./navigation.js";
 // ── Browser Lifecycle ───────────────────────────────────────────────
 
@@ -19,6 +19,11 @@ export let activePage: Page | null = null;
 export function getContext(): BrowserContext | null { return context; }
 
 export function findBrowserPath(): string | null {
+  const wanted = process.env.ROVER_BROWSER_PATH;
+  if (wanted) {
+    if (!existsSync(wanted)) throw new Error(`ROVER_BROWSER_PATH does not exist: ${wanted}`);
+    return wanted;
+  }
   const candidates = [
     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -51,6 +56,18 @@ export function savePort(port: number): void {
     mkdirSync(ROVER_DIR, { recursive: true });
     writeFileSync(PORT_FILE, String(port));
   } catch {}
+}
+
+/**
+ * Port of the browser already running on ROVER_USER_DATA_DIR, if any. Chrome writes it in the profile when launched with
+ * port 0; the browser id next to it proves that the port was not taken over by another browser since.
+ */
+async function customProfilePort(): Promise<number | null> {
+  try {
+    const [port, path] = readFileSync(join(USER_DATA_DIR, "DevToolsActivePort"), "utf8").trim().split("\n");
+    const info: any = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3000) })).json();
+    return path && String(info.webSocketDebuggerUrl).endsWith(path) ? Number(port) : null;
+  } catch { return null; }
 }
 
 // ── Engine: playwright-core by default; ROVER_ENGINE=patchright swaps in the stealth fork (npm i patchright) which
@@ -169,7 +186,7 @@ export function setupPageListeners(page: Page): void {
 
   page.on("close", () => {
     pendingDialogs.delete(page);
-    forgetPageRefs(page);
+    forgetPageRefs(page, true);
     if (activePage === page) activePage = null;
   });
 
@@ -180,35 +197,43 @@ export function setupPageListeners(page: Page): void {
 
   // Downloads
   page.on("download", async (download: Download) => {
-    const path = await download.path().catch(() => null);
-    downloadBuffer.push({
-      url: download.url(),
-      path,
-      suggestedFilename: download.suggestedFilename(),
-      timestamp: Date.now(),
-    });
+    const entry: DownloadEntry = { url: download.url(), path: null, suggestedFilename: download.suggestedFilename(), timestamp: Date.now(), page, download };
+    downloadBuffer.push(entry);
     if (downloadBuffer.length > 100) downloadBuffer.shift();
+    entry.path = await download.path().catch(() => null);
+    entry.finishedAt = Date.now();
   });
 }
 
+let connecting: Promise<void> | null = null;
 export async function ensureBrowser(): Promise<void> {
   // Already connected?
   if (browser && browser.isConnected()) return;
+  // Parallel first calls share one connection
+  connecting ??= connectBrowser().finally(() => { connecting = null; });
+  return connecting;
+}
 
+async function connectBrowser(): Promise<void> {
   browser = null;
   context = null;
+  downloadBuffer.length = 0; // the temporary files went away with the previous connection
 
-  // If explicit port set via env, use that
+  // If explicit port set via env, use only that: never fall back to another profile's browser
   if (CDP_PORT > 0) {
-    if (await tryConnect(CDP_PORT)) { savePort(CDP_PORT); return; }
+    if (await tryConnect(CDP_PORT)) return;
+  } else if (CUSTOM_PROFILE) {
+    // A custom profile only ever uses its own browser, whatever listens on the default port
+    const port = await customProfilePort();
+    if (port && await tryConnect(port)) return;
+  } else {
+    // Try saved port from last session (so we reconnect to the same browser)
+    const savedPort = readSavedPort();
+    if (savedPort && await tryConnect(savedPort, 2000)) return;
+
+    // Try default port
+    if (await tryConnect(DEFAULT_CDP_PORT, 1500)) { savePort(DEFAULT_CDP_PORT); return; }
   }
-
-  // Try saved port from last session (so we reconnect to the same browser)
-  const savedPort = readSavedPort();
-  if (savedPort && await tryConnect(savedPort, 2000)) return;
-
-  // Try default port
-  if (await tryConnect(DEFAULT_CDP_PORT, 1500)) { savePort(DEFAULT_CDP_PORT); return; }
 
   // No existing browser — launch our own on the default port
   const browserPath = findBrowserPath();
@@ -221,31 +246,47 @@ export async function ensureBrowser(): Promise<void> {
   }
 
   mkdirSync(USER_DATA_DIR, { recursive: true });
+  const anyPort = !CDP_PORT && CUSTOM_PROFILE;
   resolvedCdpPort = CDP_PORT || DEFAULT_CDP_PORT;
 
-  // Launch browser with CDP on fixed port
+  // Launch browser with CDP on a fixed port (a custom profile without ROVER_CDP_PORT lets Chrome pick a free one)
   const child = spawn(
     browserPath,
     [
-      `--remote-debugging-port=${resolvedCdpPort}`,
+      `--remote-debugging-port=${anyPort ? 0 : resolvedCdpPort}`,
       `--user-data-dir=${USER_DATA_DIR}`,
       "--no-first-run",
       "--no-default-browser-check",
     ],
     { detached: true, stdio: "ignore" }
   );
+  let exitedAt = 0;
+  child.on("exit", () => { exitedAt = Date.now(); });
+  child.on("error", () => { exitedAt = Date.now(); });
   child.unref();
   launchedPid = child.pid || null;
-  savePort(resolvedCdpPort);
 
   // Wait for CDP to be ready
   for (let i = 0; i < 15; i++) {
     await new Promise(r => setTimeout(r, 1000));
-    if (await tryConnect(resolvedCdpPort, 2000)) return;
+    const port = anyPort ? await customProfilePort() : resolvedCdpPort;
+    if (port && await tryConnect(port, 2000)) {
+      // The shared port file is only for Rovers without a port or profile of their own
+      if (!CDP_PORT && !CUSTOM_PROFILE) savePort(port);
+      return;
+    }
+    // Chrome hands a launch over to the browser already using that profile, then exits. Leave a busy one a few seconds to answer
+    if (exitedAt && Date.now() - exitedAt > 5000) {
+      launchedPid = null;
+      throw new Error(
+        `The browser exited before CDP was ready: its profile (${USER_DATA_DIR}) is probably already open in another browser.\n\n` +
+        "Close that browser, or give this Rover its own profile with ROVER_USER_DATA_DIR."
+      );
+    }
   }
 
   throw new Error(
-    `Browser launched but CDP not ready on port ${resolvedCdpPort}.\n\n` +
+    `Browser launched but CDP not ready${anyPort ? "" : ` on port ${resolvedCdpPort}`}.\n\n` +
     "Try restarting or set ROVER_CDP_PORT manually."
   );
 }
@@ -254,6 +295,14 @@ export async function ensureBrowser(): Promise<void> {
 
 export function dialogPendingError(d: Dialog): Error {
   return new Error(`Dialog pending (${d.type()} "${d.message().slice(0, 80)}"). Call rover_alert accept or dismiss first.`);
+}
+
+let openingPage: Promise<Page> | null = null;
+
+/** In own-tab mode the replacement for a lost tab must be one of ours; null = getActivePage opens a new one. */
+function fallbackPage(preferred: Page | null): Page | null {
+  if (!OWN_TAB || (preferred && ownedPages.has(preferred))) return preferred;
+  return [...ownedPages].reverse().find(p => !p.isClosed() && !!context?.pages().includes(p)) || null;
 }
 
 /**
@@ -273,8 +322,9 @@ export async function getActivePage(opts?: { allowDialog?: boolean }): Promise<P
     const owned = [...ownedPages].filter(p => pages.includes(p));
     if (owned.length) {
       page = owned[owned.length - 1];
-    } else if (pages.length === 0) {
-      page = await context.newPage();
+    } else if (pages.length === 0 || OWN_TAB) {
+      openingPage ??= context.newPage().finally(() => { openingPage = null; });
+      page = await openingPage;
       setupPageListeners(page);
       ownedPages.add(page);
     } else {
@@ -389,6 +439,7 @@ export async function afterAction(page: Page, opts?: { beforeUrl?: string; befor
       try { opener = await withTimeout(np.opener(), 500, "opener"); } catch {}
       if (opener === page) {
         activePage = np;
+        ownedPages.add(np);
         await np.waitForLoadState("domcontentloaded", { timeout: 1500 }).catch(() => {});
         flags.push(` [NEW TAB opened: ${shortUrl(np.url(), 60)} — now active]`);
       } else {
@@ -414,8 +465,9 @@ export async function playwrightTabs(action: string, tabIndex?: number, url?: st
   await ensureBrowser();
   if (!context) throw new Error("No browser context");
 
+  // Before pages(): it may open this process's own tab
+  const active = action === "list" || action === "close" ? await getActivePage({ allowDialog: true }).catch(() => null) : null;
   const pages = context.pages();
-  const active = await getActivePage({ allowDialog: true }).catch(() => null);
 
   switch (action) {
     case "list":
@@ -457,7 +509,7 @@ export async function playwrightTabs(action: string, tabIndex?: number, url?: st
       let nowActive: number | null = null;
       if (wasActive) {
         // Re-target to the left neighbour, else the right one
-        const next = remaining[Math.min(Math.max(idx - 1, 0), remaining.length - 1)] || null;
+        const next = fallbackPage(remaining[Math.min(Math.max(idx - 1, 0), remaining.length - 1)] || null);
         activePage = next;
         nowActive = next ? remaining.indexOf(next) : null;
       } else if (active && !active.isClosed()) {
@@ -540,6 +592,7 @@ export async function playwrightPopup(action: string, urlPattern?: string, timeo
       setupPageListeners(newPage);
       await newPage.waitForLoadState("domcontentloaded", { timeout: 10000 }).catch(() => {});
       activePage = newPage;
+      ownedPages.add(newPage);
       return { url: newPage.url(), index: context.pages().indexOf(newPage), active: true };
     }
 
@@ -549,6 +602,7 @@ export async function playwrightPopup(action: string, urlPattern?: string, timeo
       const popup = candidates[candidates.length - 1];
       if (!popup) throw new Error(`No popup${urlPattern ? ` matching "${urlPattern}"` : ""} open — run rover_tabs list`);
       activePage = popup;
+      ownedPages.add(popup);
       await popup.bringToFront().catch(() => {});
       return { switched_to: context.pages().indexOf(popup), url: popup.url(), active: true };
     }
@@ -559,7 +613,7 @@ export async function playwrightPopup(action: string, urlPattern?: string, timeo
       if (active) {
         try { main = (await withTimeout(active.opener(), 1000, "opener")) || undefined; } catch {}
       }
-      if (!main || main.isClosed()) main = pages.find(p => p !== active && !p.isClosed());
+      if (!main || main.isClosed()) main = pages.find(p => p !== active && !p.isClosed() && (!OWN_TAB || ownedPages.has(p)));
       if (!main) throw new Error("No other tab to switch to — run rover_tabs list");
       activePage = main;
       await main.bringToFront().catch(() => {});
@@ -583,7 +637,7 @@ export async function playwrightPopup(action: string, urlPattern?: string, timeo
       await target.close().catch(() => {});
       if (wasActive) {
         const remaining = context.pages();
-        activePage = (opener && !opener.isClosed()) ? opener : (remaining[remaining.length - 1] || null);
+        activePage = fallbackPage((opener && !opener.isClosed()) ? opener : (remaining[remaining.length - 1] || null));
       }
       return { closed: target.url(), activeUrl: activePage && !activePage.isClosed() ? activePage.url() : null };
     }
@@ -655,13 +709,17 @@ export async function forceReconnect(): Promise<string> {
 
   const pages = ctx.pages();
   let how = "";
-  if (prevUrl) {
+  if (prevUrl && !(OWN_TAB && prevUrl === "about:blank")) {
     const exact = pages.find(p => p.url() === prevUrl);
-    const prefix = exact || pages.find(p => p.url().startsWith(prevUrl.split("#")[0])) || pages.find(p => prevUrl.startsWith(p.url()) && p.url().length > 12);
+    const prefix = exact || OWN_TAB ? exact : pages.find(p => p.url().startsWith(prevUrl.split("#")[0])) || pages.find(p => prevUrl.startsWith(p.url()) && p.url().length > 12);
     if (exact) { activePage = exact; how = "same target"; }
     else if (prefix) { activePage = prefix; how = `target re-matched by URL prefix`; }
   }
-  if (!activePage) {
+  if (activePage) ownedPages.add(activePage);
+  else if (OWN_TAB) {
+    activePage = await getActivePage({ allowDialog: true });
+    return `Reconnected to CDP on port ${resolvedCdpPort}. The previous tab was not found: now on a new tab. Run rover_navigate to go back to your page.`;
+  } else {
     activePage = pages[pages.length - 1] || null;
     how = prevUrl ? `TARGET CHANGED — previous tab (${shortUrl(prevUrl, 60)}) not found; now on the last tab` : "no previous target";
   }

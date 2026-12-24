@@ -43,6 +43,7 @@
     "test:forms": "node test/forms-bench.mjs",
     "test:practice": "node test/practice.mjs",
     "test:sweep": "node test/sweep.mjs",
+    "test:audit": "node test/audit.mjs",
     "docs": "node scripts/gen-docs.mjs"
   },
   "dependencies": {

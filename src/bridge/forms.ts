@@ -339,11 +339,11 @@ export async function playwrightFormAudit(): Promise<string> {
         refMap.set(refId, { role: f.hiddenFile ? "file" : "textbox", name: f.label, frameIndex: fi, nth: 0, attrToken: f.token, page });
       } else {
         for (const [id, r] of refMap) {
-          if (!r.find && r.frameIndex === fi && r.role === f.role && r.name === f.accName && r.nth === f.nth) { refId = id; break; }
+          if (!r.find && r.page === page && r.frameIndex === fi && r.role === f.role && r.name === f.accName && r.nth === f.nth) { refId = id; break; }
         }
         if (!refId && f.role !== "file") {
           refId = nextRefId();
-          refMap.set(refId, { role: f.role, name: f.accName, frameIndex: fi, nth: f.nth });
+          refMap.set(refId, { role: f.role, name: f.accName, frameIndex: fi, nth: f.nth, page });
         }
       }
       all.push({ ...f, frameIndex: fi, refId });
@@ -1096,7 +1096,7 @@ export async function playwrightUpload(filePath: string, options?: { selector?: 
   const page = await getActivePage();
   const beforeUrl = page.url();
   const beforePages = page.context().pages().length;
-  const paths = filePath.split(/\s*[,;]\s*|\n/).map(p => p.trim()).filter(Boolean);
+  const paths = existsSync(filePath) ? [filePath] : filePath.split(/\s*[,;]\s*|\n/).map(p => p.trim()).filter(Boolean);
   for (const p of paths) if (!existsSync(p)) throw new Error(`File not found: ${p} — pass an absolute path to an existing file.`);
 
   let input: Locator | null = null;

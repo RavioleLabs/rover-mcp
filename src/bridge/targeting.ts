@@ -552,7 +552,7 @@ export async function findElements(query: string, opts?: { role?: string; limit?
     const idx = perStrategyIdx.get(c.strategy) ?? 0;
     perStrategyIdx.set(c.strategy, idx + 1);
     const id = nextRefId();
-    refMap.set(id, { role: c.role, name: c.name, frameIndex: c.frameIndex, nth: 0, find: { query, kind: "any", strategy: c.strategy, idx } });
+    refMap.set(id, { role: c.role, name: c.name, frameIndex: c.frameIndex, nth: 0, page, find: { query, kind: "any", strategy: c.strategy, idx } });
     c.refId = id;
     const flags = [`frame ${c.frameIndex}`, c.visible ? "visible" : "hidden", c.inViewport ? "in-viewport" : "off-screen", c.strategy];
     if (c.disabled) flags.push("disabled");

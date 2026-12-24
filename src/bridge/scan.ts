@@ -379,7 +379,7 @@ export function parseAriaLine(trimmed: string): { role: string; name: string; re
  * Number every interactive node (named or not) and register refs with a true per-(frame, role, name) nth
  * so resolveRef can use getByRole(role, { name, exact: true }).nth(n). Password values are masked.
  */
-export function numberAriaLines(snapshot: string, frameIndex: number, pwKeys?: Set<string>): ScanLine[] {
+export function numberAriaLines(page: Page, snapshot: string, frameIndex: number, pwKeys?: Set<string>): ScanLine[] {
   const out: ScanLine[] = [];
   const seen = new Map<string, number>();
 
@@ -393,7 +393,7 @@ export function numberAriaLines(snapshot: string, frameIndex: number, pwKeys?: S
       const nth = seen.get(key) ?? 0;
       seen.set(key, nth + 1);
       const id = nextRefId();
-      refMap.set(id, { role, name, frameIndex, nth });
+      refMap.set(id, { role, name, frameIndex, nth, page });
       let text = trimmed;
       if (role === "textbox" && pwKeys?.has(`${name}|${nth}`) && /^\s*:\s*\S/.test(parsed.rest)) {
         text = trimmed.slice(0, trimmed.length - parsed.rest.length) + parsed.rest.replace(/^(\s*:\s*).*$/, `$1${MASK}`);
@@ -414,7 +414,7 @@ export function isInteractive(role: string): boolean {
   ].includes(role);
 }
 
-export function formatCDPTree(nodes: any[]): ScanLine[] {
+export function formatCDPTree(page: Page, nodes: any[]): ScanLine[] {
   const out: ScanLine[] = [];
   const seen = new Map<string, number>();
   for (const node of nodes.slice(0, 300)) {
@@ -431,7 +431,7 @@ export function formatCDPTree(nodes: any[]): ScanLine[] {
       const nth = seen.get(key) ?? 0;
       seen.set(key, nth + 1);
       const id = nextRefId();
-      refMap.set(id, { role, name, frameIndex: 0, nth });
+      refMap.set(id, { role, name, frameIndex: 0, nth, page });
       out.push({ text: `[${id}] ${line}`, role, id });
     } else {
       out.push({ text: `    ${line}`, role });
@@ -499,7 +499,7 @@ export async function ariaSnapshot(opts?: ScanOptions): Promise<string> {
             const snapshot = await withTimeout(f.locator("body").ariaSnapshot({ timeout: 2000 }), 2500, "frame scan");
             if (!snapshot.trim()) continue;
             lines.push({ text: `\n--- frame ${fi - 1} (${shortUrl(f.url(), 60)}) ---`, header: true });
-            const numbered = numberAriaLines(snapshot, fi, await passwordKeys(f));
+            const numbered = numberAriaLines(page, snapshot, fi, await passwordKeys(f));
             interactive += numbered.filter(l => l.id !== undefined).length;
             lines.push(...numbered);
           } catch {}
@@ -532,7 +532,7 @@ export async function ariaSnapshot(opts?: ScanOptions): Promise<string> {
     const raw = await withTimeout(page.locator("body").ariaSnapshot({ timeout: READ_TIMEOUT_MS }), READ_TIMEOUT_MS + 500, "rover_scan");
     const hoisted = hoistDialog(raw);
     legacyModal = hoisted.modal;
-    lines.push(...numberAriaLines(hoisted.text, 0, await passwordKeys(page.mainFrame())));
+    lines.push(...numberAriaLines(page, hoisted.text, 0, await passwordKeys(page.mainFrame())));
   } catch (e: any) {
     if (/did not respond/.test(String(e?.message))) throw e;
     // Fallback: CDP accessibility tree
@@ -540,7 +540,7 @@ export async function ariaSnapshot(opts?: ScanOptions): Promise<string> {
       const cdp = await page.context().newCDPSession(page);
       const { nodes } = await withTimeout(cdp.send("Accessibility.getFullAXTree"), READ_TIMEOUT_MS, "rover_scan");
       await cdp.detach();
-      lines.push(...formatCDPTree(nodes));
+      lines.push(...formatCDPTree(page, nodes));
     } catch {}
   }
 
@@ -551,7 +551,7 @@ export async function ariaSnapshot(opts?: ScanOptions): Promise<string> {
       const frameSnapshot = await frame.locator("body").ariaSnapshot({ timeout: 3000 });
       if (frameSnapshot.trim()) {
         lines.push({ text: `\n--- iframe ${fi - 1} (${shortUrl(frame.url(), 60)}) ---`, header: true });
-        lines.push(...numberAriaLines(frameSnapshot, fi, await passwordKeys(frame)));
+        lines.push(...numberAriaLines(page, frameSnapshot, fi, await passwordKeys(frame)));
       }
     } catch {}
   }
@@ -571,6 +571,8 @@ export async function resolveRef(id: number): Promise<{ frame: Page | Frame; loc
   const page = await getActivePage();
   const label = `#${id} (${ref.role}${ref.name ? ` "${ref.name}"` : ""})`;
 
+  if (ref.page !== page) throw new Error(`${label} was read on another tab (or before a reconnect). Switch back with rover_tabs, or run rover_scan here.`);
+
   // Refs from rover_find: re-run the same query and pick the same candidate
   if (ref.find) {
     const cands = await findCandidates(ref.find.query, ref.find.kind, { limit: 20, all: true });
@@ -585,7 +587,7 @@ export async function resolveRef(id: number): Promise<{ frame: Page | Frame; loc
   const frames = orderedFrames(page);
 
   // Refs from rover_scan: exact element through Playwright's aria-ref engine (frames included)
-  if (ref.ariaRef && (!ref.page || ref.page === page)) {
+  if (ref.ariaRef) {
     try {
       const loc = page.locator(`aria-ref=${ref.ariaRef}`);
       if ((await withTimeout(loc.count(), 2000, "ref lookup")) > 0) return { frame: page, locator: loc.first(), label };
@@ -635,7 +637,7 @@ export async function playwrightIframeScan(iframeIndex?: number): Promise<string
 
   const render = async (frame: Frame, k: number, timeout: number): Promise<string> => {
     const snapshot = await withTimeout(frame.locator("body").ariaSnapshot({ timeout }), timeout + 500, "rover_iframe");
-    const lines = numberAriaLines(snapshot, k + 1, await passwordKeys(frame));
+    const lines = numberAriaLines(page, snapshot, k + 1, await passwordKeys(frame));
     const body = renderScanLines(lines, { maxChars: 12000 });
     return `iframe ${k} (${shortUrl(frame.url(), 80)}) — ${lines.filter(l => l.id !== undefined).length} interactive:\n${body || "(empty)"}`;
   };

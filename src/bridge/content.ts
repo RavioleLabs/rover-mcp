@@ -202,14 +202,28 @@ export const EXTRACT_FN = (args: { mode: ExtractMode; selector: string | null })
       }).join("\n");
     }
     case "prices": {
-      const text = clean((rootEl as HTMLElement).innerText || "");
-      const re = /(?:[$€£¥₹]\s?\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s?(?:USD|EUR|GBP|INR|CAD|AUD|JPY|€|£|\$))/g;
+      // Tabs and newlines are kept: a cell or line break never separates the thousands of one amount
+      const text = ((rootEl as HTMLElement).innerText || "").replace(/[^\S\n\t\u00a0\u202f]+/g, " ");
+      const nodes: string[] = [];
+      const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) { const t = walker.currentNode.nodeValue || ""; if (/\d \d/.test(t.replace(/[^\S\u00a0\u202f]+/g, " "))) nodes.push(t.replace(/[^\S\u00a0\u202f]+/g, " ")); }
+      // 1,00,000 (lakh) | 350 000 / 1.234 / 1,234 | plain digits, then decimals. A plain space only counts before a trailing currency.
+      const amount = (sep: string) => `(?:\\d{1,2}(?:,\\d{2})+,\\d{3}|\\d{1,3}(?:[${sep}\\u00a0\\u202f.,]\\d{3})+|\\d+)(?:[.,]\\d+)?(?!\\d)`;
+      const re = new RegExp(`[$€£¥₹]\\s?${amount("")}|(?<!\\d)(?<!\\d[.,])${amount(" ")}\\s?(?:USD|EUR|GBP|INR|CAD|AUD|JPY|€|£|\\$)`, "g");
       const hits: string[] = [];
       let m: RegExpExecArray | null;
       while ((m = re.exec(text)) && hits.length < 100) {
-        const start = Math.max(0, m.index - 40);
-        const ctx = text.slice(start, m.index).trim().split(/\s+/).slice(-6).join(" ");
-        hits.push(`${m[0].trim()}${ctx ? `  ← …${ctx}` : ""}`);
+        let price = m[0], at = m.index, other = "";
+        // "2" and "350 €" in two elements are not 2 350 €: the spaced digits must sit in one text node
+        for (let digits; (digits = price.match(/^\d[\d.,\u00a0\u202f]*(?: \d{3})+/)) && !nodes.some(n => n.includes(digits![0])); ) {
+          other ||= price;
+          const cut = price.indexOf(" ") + 1;
+          price = price.slice(cut); at += cut;
+        }
+        // "iPhone 15 999 €": only a reader can tell, so both readings are given
+        if (!other && /^\d{1,3} [1-9]/.test(price) && /[\p{L}\d] $/u.test(text.slice(0, at))) other = price.slice(price.indexOf(" ") + 1);
+        const ctx = text.slice(Math.max(0, at - 40), at).trim().split(/\s+/).slice(-6).join(" ");
+        hits.push(`${clean(price)}${other ? ` (or ${clean(other)})` : ""}${ctx ? `  ← …${ctx}` : ""}`);
       }
       if (!hits.length) return "No prices (currency amounts) found" + (args.selector ? ` under "${args.selector}"` : "");
       return `${hits.length} price(s):\n${hits.join("\n")}`;
@@ -268,12 +282,25 @@ export async function playwrightDownload(action: string, savePath?: string, time
         timestamp: d.timestamp,
       }));
 
-    case "wait":
+    case "wait": {
       const page = await getActivePage();
-      const download = await page.waitForEvent("download", { timeout });
-      const path = savePath || join(homedir(), "Downloads", download.suggestedFilename());
-      await download.saveAs(path);
-      return { url: download.url(), path, filename: download.suggestedFilename() };
+      const deadline = Date.now() + timeout;
+      // Every download is recorded when it starts, so one that began before this call is not lost. Newest first, each
+      // one handed out once; another open tab's downloads are left alone (a closed tab = a target=_blank download).
+      const next = () => [...downloadBuffer].reverse().find(d => !d.saved && (d.page === page || d.page.isClosed()) && (!d.finishedAt || Date.now() - d.finishedAt < 60_000));
+      let entry = next();
+      while (!entry && Date.now() < deadline) { await sleep(100); entry = next(); }
+      if (!entry) throw new Error(`No download started within ${timeout} ms.`);
+      entry.saved = true;
+      const dest = savePath || join(homedir(), "Downloads", entry.suggestedFilename);
+      try {
+        await withTimeout(entry.download.saveAs(dest), Math.max(1000, deadline - Date.now()), "download");
+      } catch (e) {
+        if (/did not respond within/.test(cleanError(e))) { entry.saved = false; throw new Error(`"${entry.suggestedFilename}" is still downloading after ${timeout} ms — call rover_download wait again.`); }
+        throw new Error(`Download of "${entry.suggestedFilename}" failed: ${cleanError(e)}`);
+      }
+      return { url: entry.url, path: dest, filename: entry.suggestedFilename };
+    }
 
     case "clear":
       downloadBuffer.length = 0;

@@ -1,17 +1,21 @@
 // ── Rover MCP v2 — bridge/state: Config, shared mutable state (refs, buffers, dialogs), tiny helpers.
 // Split from playwright-bridge.ts (one scope) — see playwright-bridge.ts for the barrel.
 
-import { type Page, type BrowserContext, type Dialog, type Frame } from "playwright-core";
+import { type Page, type BrowserContext, type Dialog, type Download, type Frame } from "playwright-core";
 import { homedir } from "os";
-import { join } from "path";
+import { join, resolve } from "path";
 import type { Kind } from "./targeting.js";
 // ── Config ──────────────────────────────────────────────────────────
 
 export const ROVER_DIR = join(homedir(), ".rover-mcp");
-export const USER_DATA_DIR = join(ROVER_DIR, "browser-data");
+const DEFAULT_USER_DATA_DIR = join(ROVER_DIR, "browser-data");
+// MCP configs do not go through a shell, so a leading ~ has to be expanded here
+export const USER_DATA_DIR = process.env.ROVER_USER_DATA_DIR ? resolve(process.env.ROVER_USER_DATA_DIR.replace(/^~(?=\/|$)/, homedir())) : DEFAULT_USER_DATA_DIR;
+export const CUSTOM_PROFILE = USER_DATA_DIR !== DEFAULT_USER_DATA_DIR;
 export const PORT_FILE = join(ROVER_DIR, "cdp-port");
 export const DEFAULT_CDP_PORT = 9222;
 export const CDP_PORT = parseInt(process.env.ROVER_CDP_PORT || "0") || 0; // 0 = use default
+export const OWN_TAB = process.env.ROVER_OWN_TAB === "1"; // several Rover processes share one browser: never fall back to a tab this one did not open
 
 export const HUMAN_DEFAULT = process.env.ROVER_HUMAN === "1" || process.env.ROVER_HUMAN === "true";
 export const HUMAN_DISABLED = process.env.ROVER_HUMAN === "0" || process.env.ROVER_HUMAN === "false";
@@ -86,7 +90,8 @@ export interface RefEntry {
   nth: number;
   // Refs registered by rover_scan (Playwright AI snapshot): exact element via the aria-ref selector engine
   ariaRef?: string;
-  page?: Page;
+  // Tab the element was read on: an id is never used on another tab
+  page: Page;
   // Refs registered by rover_form_audit for custom controls: element stamped with data-rover-ref="<token>"
   attrToken?: string;
   // Refs registered by rover_find: re-resolved by re-running the same query
@@ -108,10 +113,11 @@ export function stableIdFor(page: Page, ariaRef: string): number {
 /** Last full AI snapshot per page — the baseline of rover_scan mode:"changes" on engines without tracked diffs. */
 export const lastFullSnapshot = new WeakMap<Page, string>();
 
-export function forgetPageRefs(page: Page): void {
+export function forgetPageRefs(page: Page, closed = false): void {
   ariaRefIds.delete(page);
   lastFullSnapshot.delete(page);
-  for (const [id, r] of refMap) if (r.page === page) refMap.delete(id);
+  // Refs re-resolved by query or by role + name survive a navigation, not the tab itself
+  for (const [id, r] of refMap) if (r.page === page && (closed || r.ariaRef || r.attrToken)) refMap.delete(id);
 }
 
 // Event buffers
@@ -120,7 +126,9 @@ export interface NetEntry { method: string; url: string; status?: number; type?:
 export const networkBuffer: NetEntry[] = [];
 export const wsBuffer: { url: string; data: string; direction: "sent" | "received"; timestamp: number; tab: number }[] = [];
 export const pendingDialogs = new Map<Page, Dialog>();
-export const downloadBuffer: { url: string; path: string | null; suggestedFilename: string; timestamp: number }[] = [];
+/** One entry per download, added when it starts. `saved` = already handed out by rover_download wait. */
+export interface DownloadEntry { url: string; path: string | null; suggestedFilename: string; timestamp: number; page: Page; download: Download; finishedAt?: number; saved?: boolean }
+export const downloadBuffer: DownloadEntry[] = [];
 export const listenedPages = new WeakSet<Page>();
 export const listenedContexts = new WeakSet<BrowserContext>();
 export const listenedSockets = new WeakSet<object>();

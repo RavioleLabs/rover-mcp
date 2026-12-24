@@ -7,7 +7,7 @@ import { runVisionLoop, hybridRun } from "./vision-loop.js";
 import { learnClick, predictClick, getModelStats, resetModel, detectScreen, saveFlow, getFlow, listFlows, deleteFlow, markFlowResult, extractFlowVariables } from "./ml-clicker.js";
 import type { FlowAction } from "./ml-clicker.js";
 import { solveCaptcha, detectCaptchaFromScan, getInjectionScript, hasCaptchaKey } from "./captcha-solver.js";
-import { vaultSet, vaultGet, vaultDelete, vaultList, secureSubstituteVars } from "./credential-vault.js";
+import { vaultSet, vaultGet, vaultDelete, vaultList, resolveAlias, secureSubstituteVars } from "./credential-vault.js";
 import { storeTOTPSecret, generateTOTPSafe, generateTOTPFromVault } from "./totp.js";
 import { clawbot } from "./clawbot-bridge.js";
 import * as pw from "./playwright-bridge.js";
@@ -54,13 +54,20 @@ let currentTier: Tier = "standalone";
 
 const PLACEHOLDER_RE = /\{\{((?:env:)?[A-Z0-9_]+)\}\}/g;
 /** Resolve {{ALIAS}} placeholders from the vault. Reports which aliases stayed unresolved; never returns the secret in messages. */
-async function resolveSecretPlaceholders(text: string): Promise<{ text: string; substituted: boolean; missing: string[] }> {
-  if (!PLACEHOLDER_RE.test(text)) return { text, substituted: false, missing: [] };
+async function resolveSecretPlaceholders(text: string): Promise<{ text: string; substituted: boolean; missing: string[]; values: string[] }> {
+  if (!PLACEHOLDER_RE.test(text)) return { text, substituted: false, missing: [], values: [] };
   PLACEHOLDER_RE.lastIndex = 0;
-  const resolved = await secureSubstituteVars(text);
+  let resolved = text;
+  const values: string[] = [];
+  for (const name of new Set([...text.matchAll(PLACEHOLDER_RE)].map(m => m[1]))) {
+    const value = await resolveAlias(name);
+    if (value === null) continue;
+    values.push(value);
+    resolved = resolved.split(`{{${name}}}`).join(value);
+  }
   const missing = [...resolved.matchAll(PLACEHOLDER_RE)].map(m => m[1]);
   PLACEHOLDER_RE.lastIndex = 0;
-  return { text: resolved, substituted: resolved !== text, missing };
+  return { text: resolved, substituted: resolved !== text, missing, values };
 }
 
 const server = new McpServer(
@@ -114,7 +121,7 @@ function tool<S extends Shape>(
       return await handler(args ?? ({} as Args<S>));
     } catch (e: any) {
       const msg = pw.cleanError(e);
-      return text(onError ? onError(msg, args) : `Error: ${msg}${connectionHint(msg)}`);
+      return { ...text(onError ? onError(msg, args) : `Error: ${msg}${connectionHint(msg)}`), isError: true };
     }
   };
   const measured = async (args: Args<S>): Promise<ToolResult> => {

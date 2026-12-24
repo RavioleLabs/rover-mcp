@@ -250,8 +250,9 @@ Set via environment variables in your MCP config:
 | `ROVER_ALLOW_SCREENSHOT` | Skip screenshot permission dialog (`true`/`false`) |
 | `ROVER_VISION_MODEL` | Vision model override (defaults to the model set in `src/vision-loop.ts`, currently `claude-opus-5`; set `claude-sonnet-5` for cheaper runs) |
 | `ROVER_BROWSER_PATH` | Path to the Brave/Chrome binary to launch |
-| `ROVER_USER_DATA_DIR` | Browser profile directory (default: `~/.rover-mcp/browser-data`) |
-| `ROVER_CDP_PORT` | CDP port (default: `9222`) |
+| `ROVER_USER_DATA_DIR` | Browser profile directory (default: `~/.rover-mcp/browser-data`). When set, Rover only uses the browser running on this profile, on a free port unless `ROVER_CDP_PORT` is set too |
+| `ROVER_CDP_PORT` | CDP port (default: `9222`). When set, Rover only uses this port. If another browser already has the profile open, set `ROVER_USER_DATA_DIR` as well |
+| `ROVER_OWN_TAB` | `1` = start in a new tab instead of taking over an open one, for several Rover processes sharing one browser |
 | `ROVER_HUMAN` | `1` = human-paced typing/clicking everywhere · `0` = never (default: automatic on bot-protected hosts) |
 | `ROVER_HUMAN_DOMAINS` | Extra hosts that get human mode by default, comma-separated (`example.com,shop.io`) |
 | `ROVER_INPUT` | `os` = start in OS input mode (real mouse/keyboard for every action, macOS). Default: `cdp`. Switch at runtime with `rover_mode` |

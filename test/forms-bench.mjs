@@ -469,7 +469,7 @@ try {
     const h = await call("rover_help", { topic: "scripts" });
     assert(/rover_script steps=/.test(h), "help scripts topic missing");
     const idx = await call("rover_help");
-    assert(/Topics: start, forms/.test(idx), "help index missing");
+    assert(/Topics: .*\bstart, forms/.test(idx), "help index missing");
   });
   await check("modal: open dialog is announced and listed first by rover_page / rover_scan / rover_form_audit", async () => {
     await call("rover_click", { query: "Create an offer" });
